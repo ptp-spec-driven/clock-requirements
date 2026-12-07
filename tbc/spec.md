@@ -2,11 +2,11 @@
 
 **Module**: PTP Operator Stack (np-ptp-operator, np-linuxptp-daemon, cloud-event-proxy)
 
-**Author**: Vitaly Grinberg
+**Author**: Vitaly Grinberg, Jim Ramsay
 
 **Created**: 2026-06-16
 
-**Last Updated**: 2026-09-10
+**Last Updated**: 2026-12-07
 
 **Version**: release-5.1
 
@@ -308,10 +308,11 @@ A T-BC may be configured with multiple upstream (TR) ports on a single NIC for r
 
 - The ptp4l[TR] instance operates on all configured upstream ports simultaneously
 - The Alternate Best Master Clock Algorithm (A-BMCA) per the active profile binding (§5.8) selects the active upstream source
-- `ValidSourceAvailable` is TRUE when **at least one** upstream port ptp4l servo is in the S2/S3 (SLAVE) state
-- `NoValidSourceAvailable` is TRUE only when **all** upstream ports have lost SLAVE state
-- During a switchover (one port loses SLAVE, A-BMCA promotes another), there is a brief gap where no port is SLAVE. Entering holdover during this gap is correct because the DPLL is not being disciplined by PTP, and the ptp4l servo is not in the S2/S3 (SLAVE) state. When the new port reaches SLAVE, the PTPSourceQualified filter confirms stability before exiting holdover
-- If the switchover resolves (a new port reaches SLAVE) within `processDowntimeThresholds.ptp4l` (default 5 s), holdover state-change events must be suppressed to avoid brief HOLDOVER→LOCKED toggles. This aligns switchover behavior with ptp4l[TR] process failure handling (see section 9.5)
+- `ValidSourceAvailable` is TRUE when A-BMCA has selected an upstream foreign master, the ptp4l servo on the selected port has reached the S2/S3 (SLAVE) state, and the source is qualified (PTPSourceQualified)
+- `NoValidSourceAvailable` is TRUE only when **all** upstream sources are lost, as indicated by A-BMCA selecting the local clock as best master, or when the selected source is disqualified per PTPSourceQualified
+- The holdover decision is **BMCA-driven**: an upstream port leaving the SLAVE state alone is **not** source loss. Source loss is declared when A-BMCA selects the local clock as best master (observed as the `selected local clock ... as best master` message from ptp4l[TR]) or the source is disqualified per PTPSourceQualified
+- **Hitless switchover**: when A-BMCA promotes another configured upstream port (failover) or reinstates the original one (failback) without selecting the local clock, a Locked T-BC must remain Locked. The switchover must not trigger holdover, must not reset PTPSourceQualified qualification (filters, qualification state and DPLL input are preserved), and must not reconfigure DPLL pins
+
 - The `leadingInterface` setting determines which upstream port's offset is used for state machine decisions when multiple ports are in SLAVE state
 
 ### 5.7 Actors
@@ -389,15 +390,17 @@ The following conditions govern transitions between states. Each condition is ev
 
 | Condition Name | Definition | Parameters |
 | :--- | :--- | :--- |
-| **ValidSourceAvailable** | The ptp4l servo on at least one of the configured upstream (TR) ports has reached the S2 (SLAVE) state as defined in [IEEE 1588](#42-normative-references). S3 is also accepted where applicable. This is the logical inverse of NoValidSourceAvailable | — |
-| **NoValidSourceAvailable** | No upstream (TR) port ptp4l servo is in the S2/S3 (SLAVE) state. This occurs on Announce timer expiry or port state change away from SLAVE | — |
-| **PTPSourceQualified** | The upstream PTP source on the active TR port has been validated as stable. When `ptpSourceUseS3` is TRUE, the source is qualified when ptp4l reaches the S3 (SERVO_LOCKED_STABLE) servo state, and disqualified when ptp4l leaves S3/S2 or NoValidSourceAvailable occurs. When `ptpSourceUseS3` is FALSE (default), the source is qualified when ValidSourceAvailable is TRUE AND ptp4l master offset ≤ `ptpSourceQualifiedThreshold` for `ptpSourceQualifiedSamples` consecutive samples; it is disqualified when ptp4l master offset > `ptpSourceDisqualifiedThreshold` for `ptpSourceDisqualifiedSamples` consecutive samples OR NoValidSourceAvailable. This condition is used for enabling DPLL inputs (hardware sync direction PHC→DPLL) and gating the startup of `phc2sys` (and downstream `ts2phc`). | `ptpSourceQualifiedThreshold`, `ptpSourceDisqualifiedThreshold`, `ptpSourceQualifiedSamples`, `ptpSourceDisqualifiedSamples`, `ptpSourceUseS3` |
+| **ValidSourceAvailable** | A-BMCA has selected an upstream foreign master, the ptp4l servo on the selected upstream (TR) port has reached the S2 (SLAVE) state as defined in [IEEE 1588](#42-normative-references) (S3 is also accepted where applicable), AND the source is qualified (PTPSourceQualified is TRUE). This is the logical inverse of NoValidSourceAvailable | — |
+| **NoValidSourceAvailable** | No qualified upstream source: A-BMCA on ptp4l[TR] has selected the local clock as best master (reported as the `selected local clock ... as best master` message), OR the selected source has been disqualified per PTPSourceQualified. The former occurs on loss of all upstream sources (e.g. Announce timer expiry on all TR ports). A gap in SLAVE state during a hitless A-BMCA switchover between upstream ports is NOT NoValidSourceAvailable (see [§5.6](#56-upstream-port-redundancy)) | — |
+| **PTPSourceQualified** | The upstream PTP source on the active TR port has been validated as stable. When `ptpSourceUseS3` is TRUE, the source is qualified when ptp4l reaches the S3 (SERVO_LOCKED_STABLE) servo state, and disqualified when ptp4l leaves S3/S2 or A-BMCA selects the local clock as best master. When `ptpSourceUseS3` is FALSE (default), the source is qualified when an upstream foreign master is selected, the ptp4l servo is in the S2/S3 (SLAVE) state, AND ptp4l master offset ≤ `ptpSourceQualifiedThreshold` for `ptpSourceQualifiedSamples` consecutive samples; it is disqualified when ptp4l master offset > `ptpSourceDisqualifiedThreshold` for `ptpSourceDisqualifiedSamples` consecutive samples OR A-BMCA selects the local clock as best master. A change of the selected upstream port without source loss (hitless A-BMCA switchover, [§5.6](#56-upstream-port-redundancy)) does not reset qualification: the qualification state, offset filters and DPLL input are preserved. This condition is used for enabling DPLL inputs (hardware sync direction PHC→DPLL) and gating the startup of `phc2sys` (and downstream `ts2phc`). | `ptpSourceQualifiedThreshold`, `ptpSourceDisqualifiedThreshold`, `ptpSourceQualifiedSamples`, `ptpSourceDisqualifiedSamples`, `ptpSourceUseS3` |
 | **InSync** | ValidSourceAvailable AND worst-case phase offset (across ptp4l, DPLL, ts2phc measurement points) ≤ inSyncConditionThreshold for inSyncConditionTimes consecutive samples AND all PPS DPLLs in "Locked Holdover Acquired" | `inSyncConditionThreshold`, `inSyncConditionTimes` |
 | **HoldoverDataValid** | All PPS DPLLs have "Locked Holdover Acquired" as their current state | — |
 | **HoldoverCapable** | The system can satisfy holdover requirements. Current baseline: equivalent to HoldoverDataValid (all PPS DPLLs in "Locked Holdover Acquired"). **GA REQUIREMENT**: this baseline is insufficient for general availability. A production-grade definition must incorporate syntonization criteria — e.g., fractional frequency offset (FFO) within bounds specified by the oscillator manufacturer, sustained for a minimum qualifying period — to confirm the OCXO has converged before certifying holdover capability. Without FFO-based qualification, the system may enter holdover with an uncalibrated oscillator, yielding drift far exceeding the modeled ΔT(t) | — |
 | **Locked-To-FreeRun** | (**NoValidSourceAvailable** AND the system is not **HoldoverCapable**) OR any of the monitored phase offsets exceeds `LocalMaxHoldoverOffSet`. The first path (NOT HoldoverCapable) is expected only during early operation before the DPLL reaches LHAQ — once LHAQ is achieved, source loss routes through T3 (holdover) instead. The second path (offset spike) can fire at any time while Locked |`LocalMaxHoldoverOffSet` |
 | **Offset-Above-InSpecOffset** | Any of the estimated or reported DPLL phase offsets exceeds MaxInSpecOffset. | `MaxInSpecOffset` |
 | **Holdover-To-FreeRun** | Any of the estimated phase offsets exceeds LocalMaxHoldoverOffSet | `LocalMaxHoldoverOffSet` |
+
+> **Note — the disqualification path to holdover is not expected in practice.** Source disqualification in the default offset-filter mode (`ptpSourceUseS3` FALSE) means the upstream offset has exceeded `ptpSourceDisqualifiedThreshold`. In practical deployments this threshold is expected to be ≥ `LocalMaxHoldoverOffSet`: a disqualifying offset then also exceeds the holdover-to-freerun boundary, so source disqualification leads to Free-Run (T4, via the Locked-To-FreeRun offset path) — a source whose offset has drifted beyond the holdover limit cannot be held within spec, so entering holdover on disqualification does not make sense. With this configuration, holdover entry (T3) occurs only via the BMCA path (A-BMCA selects the local clock as best master). The disqualification-to-holdover path in the state machine covers only non-recommended configurations where `ptpSourceDisqualifiedThreshold` < `LocalMaxHoldoverOffSet` (disqualifying offset still within the holdover limit).
 
 ### 6.4 State Transition Table
 
@@ -502,15 +505,15 @@ This section documents unusual but realistic operating conditions. Each scenario
 
 | Scenario | Trigger | State transition(s) | E1 / E2 / E3 / E4 | Announce | Metrics |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Upstream port flapping** | Rapid SLAVE loss and reacquire on redundant TR ports (A-BMCA switchover) | Locked → Holdover-In-Spec when all TR ports lose SLAVE; Holdover-In-Spec → Locked when InSync met on new port | If gap &lt; `processDowntimeThresholds.ptp4l`: suppress E1/E2 toggles; else E1=HOLDOVER, E2=135, E4=worst-of | Class 135 during gap; restore GM IWF on re-lock | `openshift_ptp_interface_role` flaps; clock_state reflects holdover |
-| **Brief upstream loss** | Upstream unavailable &lt; `processDowntimeThresholds.ptp4l` (including switchover gap) | May enter holdover internally; no external state-change if recovered in time | **Suppressed** E1/E2 if within threshold | No persistent announce change if suppressed | Transient offset spike in metrics only |
+| **Upstream port flapping** | Rapid SLAVE loss and reacquire on redundant TR ports (A-BMCA switchover) | Locked remains Locked on hitless switchover (no state transition); Locked → Holdover-In-Spec only when A-BMCA selects the local clock as best master (all sources lost) | None while hitless (no state change); on actual source loss: E1=HOLDOVER, E2=135, E4=worst-of (suppressed if recovered within `processDowntimeThresholds.ptp4l`) | Unchanged while hitless; class 135 only on actual source loss; announce updated to new GM via IWF on switchover | `openshift_ptp_interface_role` follows BMCA port states; clock_state remains LOCKED while hitless |
+| **Brief upstream loss** | Upstream unavailable &lt; `processDowntimeThresholds.ptp4l` | May enter holdover internally; no external state-change if recovered in time | **Suppressed** E1/E2 if within threshold | No persistent announce change if suppressed | Transient offset spike in metrics only |
 | **Offset spike while Locked** | Any monitored offset exceeds `LocalMaxHoldoverOffSet` while Locked | Locked → Free-Run (T4) | E1=FREERUN, E2=248, E4=FREERUN | clockClass 248, local GM | `openshift_ptp_offset_ns` exceeds threshold |
 | **Source lost, not HoldoverCapable** | NoValidSourceAvailable AND NOT HoldoverCapable | Locked → Free-Run (T4), not T3 | E1=FREERUN, E2=248, E4=FREERUN | clockClass 248 | DPLL not in LHAQ |
 | **ptp4l[TR] crash** | ptp4l[TR] process exits | Same as source loss → holdover if HoldoverCapable | E1/E2 per holdover rules; **E3 must NOT fire** | Per holdover announce rules | process_status DOWN then UP |
 | **phc2sys / ts2phc brief outage** | Process crash, restart within respective `processDowntimeThresholds` | Composite T-BC state unchanged if upstream OK | **No** E1/E2/E3 toggle if within threshold | Unchanged | process_restart_count increments |
 | **ptp4l[TT] crash** | ptp4l[TT] process exits | TT ports report Free-Run; aggregate T-BC may stay Locked if upstream OK | E1 toggle FREERUN→LOCKED on TT recovery (per §9.5) | TT may show class 248 until recovery | interface_role MASTER→FAULTY→MASTER |
 | **Re-lock after extended holdover** | InSync met after Holdover-In-Spec or Out-Of-Spec | Holdover → Locked (T5/T8) | E1=LOCKED, E2=from GM, E4=worst-of | Fresh upstream GM via IWF; stepsRemoved+1; **no stale holdover params** | clock_class from GM |
-| **Dual-Upstream Switchover Quality Discontinuity** | Switchover between redundant TR ports (Port A → Port B) where upstream GMs differ | Locked → Holdover-In-Spec during switchover gap; Holdover-In-Spec → Locked on Port B InSync | Suppressed if gap < downtime threshold; else E1/E2 emitted | Class 135 during gap; PMC updates downstream Announce to Port B GM data upon re-lock | `openshift_ptp_interface_role` updates |
+| **Dual-Upstream Switchover Quality Discontinuity** | Switchover between redundant TR ports (Port A → Port B) where upstream GMs differ | Locked remains Locked (hitless switchover, [§5.6](#56-upstream-port-redundancy)) | None (no state change while hitless) | PMC updates downstream Announce to Port B GM data upon switchover | `openshift_ptp_interface_role` updates |
 | **Leap Second Execution during Holdover** | Pending leap second event occurs while T-BC is in Holdover state | T-BC remains in Holdover state | No state-change events | Advertise last known leap second flags and update `currentUtcOffset` locally | Metric offsets reflect UTC step |
 
 ---
@@ -804,7 +807,7 @@ If the process restarts within its configured threshold, state-change events are
 
 | Process Failed | Impact on Synchronization | Desired Behavior | Event Behavior |
 | :--- | :--- | :--- | :--- |
-| **ptp4l[TR]** | NAC PHC is no longer disciplined, but still feeds the DPLL, which remains in LHAQ throughout the outage | Must enter holdover and flip the sync direction (DPLL→PHC) for the duration of the outage (same as TR link down). The holdover mechanism handles detection and recovery | If ptp4l[TR] restarts and re-acquires SLAVE within `processDowntimeThresholds.ptp4l`, holdover state-change events must be suppressed. If downtime exceeds the threshold, clock class change events must be emitted. Must NOT emit E3 (os-clock-sync-state-change) — phc2sys is unaffected. This same threshold applies to upstream port switchovers (see section 5.6) |
+| **ptp4l[TR]** | Leading PHC is no longer disciplined, but still feeds the DPLL, which remains in LHAQ throughout the outage | Must enter holdover and flip the sync direction (DPLL→PHC) for the duration of the outage (same as TR link down). The holdover mechanism handles detection and recovery | If ptp4l[TR] restarts and re-acquires SLAVE within `processDowntimeThresholds.ptp4l`, holdover state-change events must be suppressed. If downtime exceeds the threshold, clock class change events must be emitted. Must NOT emit E3 (os-clock-sync-state-change) — phc2sys is unaffected. Hitless upstream port switchovers do not enter holdover at all (see section 5.6); this threshold applies to actual source loss |
 | **ptp4l[TT]** | PTP protocol timeout on downstream nodes | Must transition TT ports to Free-Run and back to Locked after ptp4l[TT] restarts and ports return to MASTER state (consider changing TT profile clock class to 248, so the ports will start free-running automatically)| Must emit E1 (ptp-state-change) toggle: FREERUN then LOCKED |
 | **ts2phc** | None — back in ~1 s, no TE jumps | Restart silently. Since there is no impact on synchronization, event emission should be suppressed if downtime is within `processDowntimeThreshold` | No events if within threshold |
 | **phc2sys** | None — restarted and functional in ~1 s | Restart silently. Since there is no impact on synchronization, event emission should be suppressed if downtime is within `processDowntimeThreshold` | No E3 toggle if within threshold. Current behavior (LOCKED→FREERUN→LOCKED toggle) is undesirable |
@@ -1127,7 +1130,7 @@ When a profile is designated, certain PTP parameters are fixed by the profile an
 | `inSyncConditionThreshold` | — | positive integer (ns) | Offset threshold to declare clock locked (§6.3 InSync) |
 | `inSyncConditionTimes` | — | positive integer | Consecutive samples below `inSyncConditionThreshold` required for lock (§6.3 InSync) |
 | `ptpSourceQualifiedThreshold` | — | positive integer (ns) | ptp4l master offset threshold to qualify upstream PTP source and enable DPLL inputs / phc2sys (§6.3) |
-| `ptpSourceDisqualifiedThreshold` | — | positive integer (ns) | ptp4l master offset threshold to disqualify upstream PTP source (§6.3) |
+| `ptpSourceDisqualifiedThreshold` | — | positive integer (ns) | ptp4l master offset threshold to disqualify upstream PTP source (§6.3). Expected ≥ `LocalMaxHoldoverOffSet` so that disqualification leads to Free-Run, not holdover (see §6.3 note) |
 | `ptpSourceQualifiedSamples` | `5` | positive integer | Consecutive ptp4l samples required to qualify upstream source (§6.3) |
 | `ptpSourceDisqualifiedSamples` | `5` | positive integer | Consecutive ptp4l samples required to disqualify upstream source (§6.3) |
 | `ptpSourceUseS3` | `false` | boolean | When TRUE, use ptp4l S3 servo state instead of offset filter to qualify upstream source (§6.3) |
@@ -1210,7 +1213,7 @@ Do **not** cite [ITU-T G.8273.2](#42-normative-references) in §14 traceability 
 
 | Requirement ID | Spec traceability | Requirement text |
 | :---- | :---- | :---- |
-| FUNC-TBC002-R1 | [§6.3](#63-state-transition-conditions), [T3](#64-state-transition-table) | Given a T-BC is in Locked state, when the upstream TR port loses its PTP source (NoValidSourceAvailable), then the T-BC must transition to Holdover-In-Spec, if it is holdover capable |
+| FUNC-TBC002-R1 | [§6.3](#63-state-transition-conditions), [T3](#64-state-transition-table) | Given a T-BC is in Locked state, when the upstream PTP source is lost (NoValidSourceAvailable — A-BMCA selects the local clock as best master or the source is disqualified per PTPSourceQualified, see [§5.6](#56-upstream-port-redundancy)), then the T-BC must transition to Holdover-In-Spec, if it is holdover capable. A hitless A-BMCA switchover between upstream ports must NOT trigger this transition (see FUNC-TBC023) |
 | FUNC-TBC002-R2 | [§7.1](#71-wpc-e810-pin-states), [§7.2](#72-gnr-d-e825-pin-states) | Upon entering holdover, the hardware sync direction must reverse (DPLL input disabled, DPLL output enabled) |
 | FUNC-TBC002-R3 | [§8.3](#83-holdover-in-spec-state-announce-content) | Announce messages must reflect holdover parameters: clockClass 135, gmIdentity = local, timeTraceable = TRUE |
 
@@ -1357,7 +1360,7 @@ Do **not** cite [ITU-T G.8273.2](#42-normative-references) in §14 traceability 
 
 | Requirement ID | Spec traceability | Requirement text |
 | :---- | :---- | :---- |
-| FUNC-TBC016-R1 | [§9.5 ptp4l[TR]](#95-t-bc-behavior-on-process-failure) | Given ptp4l[TR] crashes or an upstream port switchover occurs, then the system must enter holdover. If ptp4l[TR] re-acquires SLAVE within `processDowntimeThresholds.ptp4l`, holdover state-change events must be suppressed. If downtime exceeds the threshold, clock class change events must be emitted |
+| FUNC-TBC016-R1 | [§9.5 ptp4l[TR]](#95-t-bc-behavior-on-process-failure) | Given ptp4l[TR] crashes, then the system must enter holdover. If ptp4l[TR] re-acquires SLAVE within `processDowntimeThresholds.ptp4l`, holdover state-change events must be suppressed. If downtime exceeds the threshold, clock class change events must be emitted. An upstream port switchover that does not select the local clock is hitless and must not enter holdover (see FUNC-TBC023) |
 | FUNC-TBC016-R2 | [§9.5 ptp4l[TR]](#95-t-bc-behavior-on-process-failure) | Given ptp4l[TR] crashes, then E3 (os-clock-sync-state-change) must NOT be emitted — phc2sys and the PHC are unaffected |
 | FUNC-TBC016-R3 | [§9.5 ptp4l[TT]](#95-t-bc-behavior-on-process-failure) | Given ptp4l[TT] crashes, then the system must report TT ports as Free-Run (in metrics / events). The composite clock state of the system may remain in the previous state if upstream synchronization is unaffected. |
 | FUNC-TBC016-R4 | [§9.5 ts2phc](#95-t-bc-behavior-on-process-failure) | Given ts2phc crashes and restarts within `processDowntimeThresholds.ts2phc`, then no state-change events must be emitted |
@@ -1441,13 +1444,24 @@ Do **not** cite [ITU-T G.8273.2](#42-normative-references) in §14 traceability 
 
 | Requirement ID | Spec traceability | Requirement text |
 | :---- | :---- | :---- |
-| FUNC-TBC022-R1 | [§6.9](#69-resiliency-requirements), [§5.6](#56-upstream-port-redundancy) | Given redundant upstream TR ports, when ports flap (SLAVE loss/reacquire) and recovery occurs within `processDowntimeThresholds.ptp4l`, then holdover state-change events (E1/E2) must be suppressed |
+| FUNC-TBC022-R1 | [§6.9](#69-resiliency-requirements), [§5.6](#56-upstream-port-redundancy) | Given redundant upstream TR ports, when ports flap (SLAVE loss/reacquire) without A-BMCA selecting the local clock, then the T-BC must remain Locked and no holdover state-change events (E1/E2) must be emitted. If a brief source loss (local clock selected) is recovered within `processDowntimeThresholds.ptp4l`, then holdover state-change events (E1/E2) must be suppressed |
 | FUNC-TBC022-R2 | [§6.9](#69-resiliency-requirements), [§6.4 T4](#64-state-transition-table) | Given a T-BC is Locked, when the Locked-To-FreeRun condition is met due to offset spike, then the T-BC must transition to Free-Run and emit E1=FREERUN, E2=248 |
 | FUNC-TBC022-R3 | [§6.9](#69-resiliency-requirements), [§6.4 T6](#64-state-transition-table) | Given a T-BC is in Holdover-In-Spec, when offset exceeds MaxInSpecOffset, then E1 must NOT fire and E2 must emit clock class 165 |
 | FUNC-TBC022-R4 | [§6.9](#69-resiliency-requirements), [§9.5 ptp4l[TR]](#95-t-bc-behavior-on-process-failure) | Given ptp4l[TR] crashes, then E3 (os-clock-sync-state-change) must NOT be emitted |
 | FUNC-TBC022-R5 | [§6.9](#69-resiliency-requirements), [§8.7](#87-announce-update-timing) | Given re-lock from holdover, when InSync is met, then announce content must reflect fresh upstream GM data via IWF with no stale holdover parameters |
-| FUNC-TBC022-R6 | [§6.9](#69-resiliency-requirements), [§5.6](#56-upstream-port-redundancy) | Given an A-BMCA switchover occurs between redundant TR ports with differing upstream GM parameters, when the switchover gap resolves, then downstream Announce messages must be updated via PMC to reflect the new upstream GM dataset upon re-lock |
+| FUNC-TBC022-R6 | [§6.9](#69-resiliency-requirements), [§5.6](#56-upstream-port-redundancy) | Given an A-BMCA switchover occurs between redundant TR ports with differing upstream GM parameters, when the switchover completes, then downstream Announce messages must be updated via PMC to reflect the new upstream GM dataset while the T-BC remains Locked (hitless switchover) |
 | FUNC-TBC022-R7 | [§6.9](#69-resiliency-requirements) | Given a pending leap second event occurs while in Holdover state, then the T-BC must update `currentUtcOffset` locally and announce last known leap second flags |
+
+### 14.23 Upstream Port Redundancy — BMCA-Driven Holdover Decision and Hitless Switchover
+
+### ID: FUNC-TBC023
+
+| Requirement ID | Spec traceability | Requirement text |
+| :---- | :---- | :---- |
+| FUNC-TBC023-R1 | [§5.6](#56-upstream-port-redundancy), [§6.3 NoValidSourceAvailable](#63-state-transition-conditions) | Given a T-BC with configured upstream (TR) ports, then the holdover decision must be BMCA-driven: source loss is declared when A-BMCA selects the local clock as best master or the source is disqualified per PTPSourceQualified, and an upstream port leaving the SLAVE state alone must NOT trigger holdover |
+| FUNC-TBC023-R2 | [§5.6](#56-upstream-port-redundancy), [§6.4 T3](#64-state-transition-table) | Given a Locked T-BC with redundant upstream ports, when A-BMCA switches the selected upstream port (failover or failback) without selecting the local clock, then the T-BC must remain Locked — no transition to HOLDOVER or FREERUN, and no E1/E2 state-change events |
+| FUNC-TBC023-R3 | [§5.6](#56-upstream-port-redundancy), [§6.3 PTPSourceQualified](#63-state-transition-conditions) | Given a hitless A-BMCA switchover, then PTPSourceQualified qualification must be preserved: the qualification state, offset filters, and DPLL input/pin configuration must not be reset or reconfigured |
+| FUNC-TBC023-R4 | [§5.6](#56-upstream-port-redundancy), [§8.2](#82-locked-state-announce-content) | Given a hitless A-BMCA switchover between upstream ports with differing GM parameters, then downstream Announce messages must be updated to reflect the new upstream GM dataset via the IWF while the T-BC remains Locked |
 
 ---
 ## 15. Performance Requirements Specification

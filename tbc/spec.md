@@ -871,7 +871,11 @@ Note 1: openshift_ptp_max_offset_ns should not be used and will be deprecated in
 | Metric | Type | Labels | Values | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `openshift_ptp_process_status` | gauge | `config`, `node`, `process` | 0=DOWN, 1=UP | Current process liveness |
-| `openshift_ptp_process_restart_count` | counter | `config`, `node`, `process` | monotonic count | Cumulative process restart count since daemon start. The count must not include restarts due to configuration changes. |
+| `openshift_ptp_process_restart_count` | counter | `config`, `node`, `process` | nondecreasing within the applied profile set | Successful restarts after unexpected exits in the current profile set |
+
+Each counter starts at zero and increments once upon a successful restart after an unexpected exit. Initial starts, failed start attempts, and intentional stops and restarts, including configuration changes, do not increment it.
+
+On every profile-set application, including reapplying an unchanged set or applying an empty set, the daemon must remove the previous set's process-status and restart-counter series before publishing new ones. Counters for configured processes in the new set start at zero; series for removed processes must remain absent. Prometheus may retain previously scraped samples according to its retention policy.
 
 #### 11.1.6 Configuration Thresholds
 
@@ -1363,7 +1367,7 @@ Do **not** cite [ITU-T G.8273.2](#42-normative-references) in §14 traceability 
 | FUNC-TBC016-R4 | [§9.5 ts2phc](#95-t-bc-behavior-on-process-failure) | Given ts2phc crashes and restarts within `processDowntimeThresholds.ts2phc`, then no state-change events must be emitted |
 | FUNC-TBC016-R5 | [§9.5 phc2sys](#95-t-bc-behavior-on-process-failure) | Given phc2sys crashes and restarts within `processDowntimeThresholds.phc2sys`, then E3 (os-clock-sync-state-change) must NOT toggle LOCKED→FREERUN→LOCKED, unless the system clock drifts outside `SysOffsetOutOfSyncThreshold` during the downtime |
 | FUNC-TBC016-R6 | [§9.5](#95-t-bc-behavior-on-process-failure) | Given a PtpConfig CRD is applied, then `processDowntimeThresholds` must be configurable per process. Default values: 5 s for ptp4l/phc2sys/ts2phc/synce4l/chronyd, 1 s for gpsd/gpspipe. Range: 0–86400 s |
-| FUNC-TBC016-R7 | [§9.5](#95-t-bc-behavior-on-process-failure) | Given any timing process crashes, then it must be automatically restarted |
+| FUNC-TBC016-R7 | [§9.5](#95-t-bc-behavior-on-process-failure), [§11.1.5](#1115-process-health) | Given a timing process exits unexpectedly, then it must be automatically restarted and its `openshift_ptp_process_restart_count` must increment exactly once after a successful restart within the current profile set |
 
 ### 14.17 Hardware Pin State Verification
 
@@ -1420,6 +1424,7 @@ Do **not** cite [ITU-T G.8273.2](#42-normative-references) in §14 traceability 
 | FUNC-TBC020-R5 | [§11.1.4](#1114-interface-role) | Given a T-BC is running, then `openshift_ptp_interface_role` must be emitted per PTP interface with port state (PASSIVE/SLAVE/MASTER/FAULTY/UNKNOWN/LISTENING) |
 | FUNC-TBC020-R6 | [§11.1.5](#1115-process-health) | Given a T-BC is running, then `openshift_ptp_process_status` (0=DOWN, 1=UP) and `openshift_ptp_process_restart_count` must be emitted per managed process |
 | FUNC-TBC020-R7 | [§11.1.6](#1116-configuration-thresholds) | Given a T-BC is configured, then `openshift_ptp_threshold` must expose the active values of `MaxInSpecOffset`, `LocalMaxHoldoverOffSet`, `inSyncConditionThreshold`, `inSyncConditionTimes`, `ptpSourceQualifiedThreshold`, `ptpSourceDisqualifiedThreshold`, `ptpSourceQualifiedSamples`, `ptpSourceDisqualifiedSamples`, `SysOffsetInSyncThreshold`, `SysOffsetOutOfSyncThreshold`, and `SysOffsetSamples` per profile |
+| FUNC-TBC020-R8 | [§11.1.5](#1115-process-health) | Given a profile set is applied or reapplied, including an empty set, then process status and restart counter series from the previous set must be removed, new counters must start at zero, and removed processes must not retain series |
 
 ### 14.21 Observability — Kubernetes Object Status and Events
 

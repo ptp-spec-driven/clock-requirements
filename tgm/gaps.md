@@ -4,6 +4,8 @@
 **Spec**: [tgm/spec.md](spec.md)
 **Codebases analyzed**: linuxptp-daemon, ptp-operator, cloud-event-proxy
 
+**Update (2026-12-27):** G12 reflects subsequent upstream changes; the other findings remain from the original analysis.
+
 ---
 
 ## Gap Summary
@@ -21,7 +23,7 @@
 | G9 | MEDIUM | PERF-TGM002-R2 (Holdover Duration Metric) | The holdover timer is tracked internally but no Prometheus metric exposes elapsed holdover time. Only offset is exposed. | linuxptp-daemon |
 | G10 | MEDIUM | §13.1.2, FUNC-TGM003-R4 (GNSS config) | `antennaCableDelay` is not a user-configurable GNSS parameter. `GNSSInit` exposes only antenna voltage, constellations, survey-in and extra commands. | ptp-operator, linuxptp-daemon |
 | G11 | MEDIUM | §13.1.1, FUNC-TGM002-R5 (Profile validation) | Profile-mandated (Tier-1) PTP parameters (`network_transport=L2`, `delay_mechanism`, `time_stamping=hardware`, `dataset_comparison`, `transportSpecific=0x0`, `priority1=128`) are not validated/rejected at admission time against the declared G.8275.1 profile. | ptp-operator |
-| G12 | LOW | §11.1.5 (note), FUNC-TGM007-R5 | `process_restart_count` increments on the initial process start and on config-change restarts, and the per-config series is deleted on config change — contrary to the spec's "cumulative since daemon start, excluding config-change restarts" definition. | linuxptp-daemon |
+| G12 | LOW | §11.1.5, FUNC-TGM007-R5, FUNC-TGM008-R8 | **Resolved upstream:** [#351](https://github.com/k8snetworkplumbingwg/linuxptp-daemon/pull/351) counts successful crash recoveries, and [#364](https://github.com/k8snetworkplumbingwg/linuxptp-daemon/pull/364) clears metrics on profile application. Counters now start at zero for each applied profile set. | linuxptp-daemon |
 
 ---
 
@@ -42,7 +44,7 @@
 | G8 | `pkg/event/event.go` | 1120, 1155-1166 | `case GM:` sets `FrequencyTraceable = true` unconditionally; the `ClockClassFreerun` branch sets `TimeTraceable=false` but never clears `FrequencyTraceable`. | Set `FrequencyTraceable = false` for Free-Run (class 248). |
 | G9 | `pkg/daemon/metrics.go`, `pkg/metrics/register.go` | — | No metric tracks elapsed time in holdover; only `offset_ns` is exposed. | Add and publish a holdover-duration gauge/counter for operator compliance checks. |
 | G10 | `pkg/hardwareconfig/gnss.go` | 106-127 | `buildGNSSInitCommands` emits antenna-voltage, constellation, survey-in and extra commands only. No cable-delay command. | Emit receiver config for `antennaCableDelay`. |
-| G12 | `pkg/daemon/metrics.go` | 555-562, 651-656 | `UpdateProcessStatusMetrics` increments `ProcessRestartCount` on every transition to UP (incl. first start); `deleteProcessStatusMetrics` deletes the series on config change. | Exclude initial start and config-change restarts; keep the counter cumulative since daemon start. |
+| G12 | `pkg/daemon/ptp_process.go`, `pkg/daemon/daemon.go`, `pkg/daemon/metrics.go` | — | **Resolved upstream:** successful crash recoveries increment the counter; profile retirement clears old metric series. | Start counters at zero for each profile set; exclude initial starts, failed attempts, and intentional restarts. |
 
 **Matching requirements (no gap):**
 - Core transitions T1/T2/T3/T4/T5/T7 and announce content for classes 6/7/248, including Locked `clockAccuracy=0x21` and `offsetScaledLogVariance=0x4e5d` (`pkg/event/event.go` `updateClockClass`).
@@ -50,6 +52,7 @@
 - Holdover model parameters `MaxInSpecOffset`, `LocalMaxHoldoverOffSet`, `LocalHoldoverTimeout` and timer/slope (`pkg/dpll/dpll.go`).
 - Process startup ordering and automatic restart without reordering healthy processes (§9.2/§9.3).
 - Prometheus metrics of §11.1 (`clock_state`, `clock_class`, `offset_ns`, `delay_ns`, `frequency_adjustment_ns`, `phase_status`, `frequency_status`, `interface_role`, `process_status`, `process_restart_count`).
+- Process restart counters track successful crash recoveries within the applied profile set and reset on reapplication (G12, upstream).
 - SyncE EEC state and QL/EXT-QL monitoring (§5.3; note S-01 SyncE↔clock-state coupling is FFS in the spec).
 - PTP auth key-material (`sa_file`) change detection with process restart (FUNC-TGM010-R2).
 - GNSS constellation selection, survey-in start, and custom commands (FUNC-TGM003-R1/R2/R5).
@@ -97,7 +100,3 @@
 8. **G9 (holdover duration metric)**: Add and publish a holdover-duration metric.
 9. **G10 (GNSS cable delay)**: Add `antennaCableDelay` and emit the receiver configuration.
 10. **G11 (profile-mandated validation)**: Extend the `PtpConfig` webhook with profile-aware Tier-1 parameter enforcement. (Also resolve the §5.7 vs §13.1.1 `delay_mechanism` P2P/E2E inconsistency in the spec.)
-
-### Nice to have (LOW)
-
-11. **G12 (process_restart_count semantics)**: Exclude initial start and config-change restarts; keep the counter cumulative since daemon start.

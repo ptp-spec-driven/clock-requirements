@@ -735,7 +735,11 @@ The following metrics must be exposed for T-GM monitoring. All metrics use the `
 | Metric                                | Type    | Labels                      | Values          | Description                                                                                                           |
 | :------------------------------------ | :------ | :-------------------------- | :-------------- | :-------------------------------------------------------------------------------------------------------------------- |
 | `openshift_ptp_process_status`        | gauge   | `config`, `node`, `process` | 0=DOWN, 1=UP    | Current process liveness                                                                                              |
-| `openshift_ptp_process_restart_count` | counter | `config`, `node`, `process` | monotonic count | Cumulative process restart count since daemon start. The count must not include restarts due to configuration changes |
+| `openshift_ptp_process_restart_count` | counter | `config`, `node`, `process` | nondecreasing within the applied profile set | Successful restarts after unexpected exits in the current profile set |
+
+Each counter starts at zero and increments once upon a successful restart after an unexpected exit. Initial starts, failed start attempts, and intentional stops and restarts, including configuration changes, do not increment it.
+
+On every profile-set application, including reapplying an unchanged set or applying an empty set, the daemon must remove the previous set's process-status and restart-counter series before publishing new ones. Counters for configured processes in the new set start at zero; series for removed processes must remain absent. Prometheus may retain previously scraped samples according to its retention policy.
 
 ### 11.2 Logging Requirements
 
@@ -1017,7 +1021,7 @@ Functional requirements in this section express **testable product behaviour** d
 | FUNC-TGM007-R2 | [§9.5 ts2phc](#95-t-gm-behaviour-on-process-failure)  | Given ts2phc crashes and remains down beyond `processDowntimeThresholds.ts2phc`, then the system must enter holdover and emit clock class change events |
 | FUNC-TGM007-R3 | [§9.5 ptp4l](#95-t-gm-behaviour-on-process-failure)   | Given ptp4l crashes, then downstream clients lose synchronisation; clock class change events must be emitted if downtime exceeds the threshold          |
 | FUNC-TGM007-R4 | [§9.5 phc2sys](#95-t-gm-behaviour-on-process-failure) | Given phc2sys crashes and restarts within its threshold, then E3 (os-clock-sync-state-change) must NOT toggle LOCKED→FREERUN→LOCKED                     |
-| FUNC-TGM007-R5 | [§9.3](#93-process-lifecycle)                         | Given any timing process crashes, then it must be automatically restarted and `openshift_ptp_process_restart_count` must be incremented                 |
+| FUNC-TGM007-R5 | [§9.3](#93-process-lifecycle), [§11.1.5](#1115-process-health) | Given a timing process exits unexpectedly, then it must be automatically restarted and its `openshift_ptp_process_restart_count` must increment exactly once after a successful restart within the current profile set |
 
 ### 15.8 Observability — Metrics Emission
 
@@ -1032,6 +1036,7 @@ Functional requirements in this section express **testable product behaviour** d
 | FUNC-TGM008-R5 | [§11.1.5 process_status](#1115-process-health)                    | Given a T-GM is running, then `openshift_ptp_process_status` (0=DOWN, 1=UP) and `openshift_ptp_process_restart_count` must be emitted per managed process     |
 | FUNC-TGM008-R6 | [§10.4](#104-phc-status-monitoring), [§11.1.3](#1113-dpll-status) | Given a T-GM has GNSS and DPLL subsystems, then GNSS fix state, GNSS offset, DPLL lock state, and DPLL phase offset metrics must be published once per second |
 | FUNC-TGM008-R7 | [§6.2](#62-state-definitions), [§6.4](#64-state-transition-conditions) | Given a T-GM is in any composite state, then the system must provide a uniquely and unambiguously observable representation of its current state across the four-state model defined in §6.2 (Free-Run, Locked, Holdover-In-Spec, Holdover-Out-Of-Spec), including differentiation of the two holdover sub-states per the criteria defined in §6.4 |
+| FUNC-TGM008-R8 | [§11.1.5](#1115-process-health) | Given a profile set is applied or reapplied, including an empty set, then process status and restart counter series from the previous set must be removed, new counters must start at zero, and removed processes must not retain series |
 
 ---
 
